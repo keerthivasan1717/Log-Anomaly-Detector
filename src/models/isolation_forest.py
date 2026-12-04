@@ -27,11 +27,20 @@ class IsolationForestDetector:
         )
         self.threshold: float = 0.0
 
-    def fit(self, X_train: np.ndarray, threshold_percentile: float = 99.0) -> None:
-        """Fit scaler + Isolation Forest on normal windows and calibrate threshold."""
+    def fit(
+        self,
+        X_train: np.ndarray,
+        threshold_percentile: float = 99.0,
+        X_cal: np.ndarray | None = None,
+    ) -> None:
+        """Fit scaler + Isolation Forest on normal train windows, calibrate on X_cal (or X_train)."""
         X_scaled = self.scaler.fit_transform(X_train)
         self.model.fit(X_scaled)
-        scores = self.score(X_train)
+        self.calibrate(X_cal if X_cal is not None else X_train, threshold_percentile)
+
+    def calibrate(self, X_cal: np.ndarray, threshold_percentile: float = 99.0) -> None:
+        """Set anomaly threshold on a held-out normal calibration split."""
+        scores = self.score(X_cal)
         self.threshold = float(np.percentile(scores, threshold_percentile))
 
     def score(self, X: np.ndarray) -> np.ndarray:

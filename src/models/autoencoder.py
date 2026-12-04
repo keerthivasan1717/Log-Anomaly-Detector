@@ -54,8 +54,13 @@ class AutoencoderDetector:
         self.net = _MLPAutoencoder(input_dim=input_dim, latent_dim=latent_dim)
         self.threshold: float = 0.0
 
-    def fit(self, X_train: np.ndarray, threshold_percentile: float = 99.0) -> list[float]:
-        """Train Autoencoder on normal windows; returns epoch MSE losses."""
+    def fit(
+        self,
+        X_train: np.ndarray,
+        threshold_percentile: float = 99.0,
+        X_cal: np.ndarray | None = None,
+    ) -> list[float]:
+        """Train Autoencoder on normal windows and calibrate threshold on X_cal (or X_train)."""
         X_scaled = self.scaler.fit_transform(X_train).astype(np.float32)
         dataset = TensorDataset(torch.from_numpy(X_scaled))
         loader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True)
@@ -76,9 +81,13 @@ class AutoencoderDetector:
                 epoch_loss += loss.item() * len(batch)
             losses.append(epoch_loss / len(X_scaled))
 
-        scores = self.score(X_train)
-        self.threshold = float(np.percentile(scores, threshold_percentile))
+        self.calibrate(X_cal if X_cal is not None else X_train, threshold_percentile)
         return losses
+
+    def calibrate(self, X_cal: np.ndarray, threshold_percentile: float = 99.0) -> None:
+        """Set anomaly threshold on a held-out normal calibration split."""
+        scores = self.score(X_cal)
+        self.threshold = float(np.percentile(scores, threshold_percentile))
 
     def score(self, X: np.ndarray) -> np.ndarray:
         """Compute per-window reconstruction MSE (higher = more anomalous)."""
