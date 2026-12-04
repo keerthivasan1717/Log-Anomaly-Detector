@@ -68,6 +68,7 @@ def stream_journalctl(
     follow: bool = True,
     lines: int | None = None,
     since: str | None = None,
+    until: str | None = None,
 ) -> Iterator[LogEvent]:
     """Stream LogEvent objects from systemd journalctl."""
     cmd = ["journalctl", "-o", "json", "--no-pager"]
@@ -77,6 +78,8 @@ def stream_journalctl(
         cmd.extend(["-n", str(lines)])
     if since is not None:
         cmd.extend(["--since", since])
+    if until is not None:
+        cmd.extend(["--until", until])
 
     proc = subprocess.Popen(
         cmd,
@@ -117,15 +120,16 @@ def read_jsonl(path: str | Path) -> Iterator[LogEvent]:
 
 def capture_journal_to_jsonl(
     output_path: str | Path,
-    lines: int = 2000,
+    lines: int | None = 2000,
     since: str | None = None,
+    until: str | None = None,
 ) -> int:
     """Capture historical journalctl logs to a JSONL file for offline training/eval."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with out.open("w", encoding="utf-8") as f:
-        for event in stream_journalctl(follow=False, lines=lines, since=since):
+        for event in stream_journalctl(follow=False, lines=lines, since=since, until=until):
             f.write(json.dumps(event.to_dict()) + "\n")
             count += 1
     return count
