@@ -6,3 +6,4 @@ data/*.jsonl
 *.pkl
 *.pt
 *.bin
+INTERVIEW_PREP.md
