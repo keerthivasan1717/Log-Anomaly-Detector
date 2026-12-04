@@ -1,4 +1,4 @@
-"""End-to-end training, fault-injection evaluation, and ablation reporting."""
+"""End-to-end training, 3-way chronological calibration, fault-injection evaluation, and ablation reporting."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Sequence
 
 import numpy as np
 
-from src.collector import LogEvent, read_jsonl
+from src.collector import read_jsonl
 from src.fault_injection.runner import FaultEvent
 from src.features import WindowFeatureExtractor, WindowSample
 from src.models.autoencoder import AutoencoderDetector
@@ -27,6 +27,7 @@ class EvalMetrics:
     detection_rate: float
     false_positive_rate: float
     mean_latency_sec: float | None
+    std_latency_sec: float | None
     window_precision: float
     window_recall: float
     window_f1: float
@@ -54,15 +55,14 @@ def compute_metrics(
     model_name: str,
     window_sec: float,
     threshold_percentile: float,
-    normal_val_preds: np.ndarray,
+    normal_test_preds: np.ndarray,
     fault_windows: Sequence[WindowSample],
     fault_preds: np.ndarray,
     faults: Sequence[FaultEvent],
 ) -> EvalMetrics:
-    """Compute FPR on held-out normal windows + detection rate, latency, and F1 on fault stream."""
-    fpr = float(normal_val_preds.mean()) if len(normal_val_preds) > 0 else 0.0
+    """Compute FPR on held-out normal test windows + detection rate, latency spread, and F1."""
+    fpr = float(normal_test_preds.mean()) if len(normal_test_preds) > 0 else 0.0
 
-    # Ground truth label for each window in fault_windows
     y_true = np.array(
         [any(window_overlaps_fault(w, f) for f in faults) for w in fault_windows],
         dtype=bool,
@@ -77,14 +77,12 @@ def compute_metrics(
     recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
 
-    # Event-level detection & latency
     detected = 0
     latencies: list[float] = []
     for fault in faults:
         first_alert_ts: float | None = None
         for w, pred in zip(fault_windows, y_pred):
             if pred and window_overlaps_fault(w, fault):
-                # Alert fires at the end of the sliding window
                 first_alert_ts = w.end_time
                 break
         if first_alert_ts is not None:
@@ -94,6 +92,7 @@ def compute_metrics(
     total_faults = len(faults)
     detection_rate = detected / total_faults if total_faults > 0 else 0.0
     mean_latency = float(np.mean(latencies)) if latencies else None
+    std_latency = float(np.std(latencies)) if latencies else None
 
     return EvalMetrics(
         model_name=model_name,
@@ -104,6 +103,7 @@ def compute_metrics(
         detection_rate=detection_rate,
         false_positive_rate=fpr,
         mean_latency_sec=mean_latency,
+        std_latency_sec=std_latency,
         window_precision=precision,
         window_recall=recall,
         window_f1=f1,
@@ -116,58 +116,65 @@ def run_evaluation(
     fault_events_path: str | Path = "data/fault_events.jsonl",
     output_dir: str | Path = "results",
 ) -> list[EvalMetrics]:
-    """Train models on normal logs, evaluate on fault injection, and save ablation table."""
+    """Train on 60% normal, calibrate on 20% normal, test on 20% normal + fault stream."""
     normal_events = list(read_jsonl(normal_path))
     fault_log_events = list(read_jsonl(fault_log_path))
     faults = load_fault_events(fault_events_path)
 
-    # Chronological 80/20 split of normal logs (no random shuffle to prevent leakage!)
-    split_idx = int(len(normal_events) * 0.8)
-    train_events = normal_events[:split_idx]
-    val_events = normal_events[split_idx:]
+    # Strict 3-way chronological split: 60% train / 20% calibration / 20% test
+    n = len(normal_events)
+    train_end = int(n * 0.6)
+    cal_end = int(n * 0.8)
+    train_events = normal_events[:train_end]
+    cal_events = normal_events[train_end:cal_end]
+    test_events = normal_events[cal_end:]
 
     all_results: list[EvalMetrics] = []
 
     for window_sec in (15.0, 30.0):
         parser = LogParser()
         train_parsed = [parser.parse(e.message, unit=e.unit) for e in train_events]
-        val_parsed = [parser.parse(e.message, unit=e.unit) for e in val_events]
+        cal_parsed = [parser.parse(e.message, unit=e.unit) for e in cal_events]
+        test_parsed = [parser.parse(e.message, unit=e.unit) for e in test_events]
         fault_parsed = [parser.parse(e.message, unit=e.unit) for e in fault_log_events]
 
         extractor = WindowFeatureExtractor(window_sec=window_sec, stride_sec=5.0)
         extractor.fit_vocab(train_parsed)
 
-        train_wins = extractor.transform_stream(train_events, train_parsed)
-        val_wins = extractor.transform_stream(val_events, val_parsed)
+        X_train = np.vstack([w.features for w in extractor.transform_stream(train_events, train_parsed)])
+        X_cal = np.vstack([w.features for w in extractor.transform_stream(cal_events, cal_parsed)])
+        X_test = np.vstack([w.features for w in extractor.transform_stream(test_events, test_parsed)])
         fault_wins = extractor.transform_stream(fault_log_events, fault_parsed)
-
-        X_train = np.vstack([w.features for w in train_wins])
-        X_val = np.vstack([w.features for w in val_wins])
         X_fault = np.vstack([w.features for w in fault_wins])
 
+        # Fit once per (model, window_sec), then calibrate at each percentile
+        if_det = IsolationForestDetector(contamination=0.01)
+        if_det.fit(X_train, threshold_percentile=99.0, X_cal=X_cal)
+
+        ae_det = AutoencoderDetector(input_dim=extractor.feature_dim, epochs=35)
+        ae_det.fit(X_train, threshold_percentile=99.0, X_cal=X_cal)
+
         for pct in (95.0, 99.0):
-            if_det = IsolationForestDetector(contamination=0.01)
-            if_det.fit(X_train, threshold_percentile=pct)
+            if_det.calibrate(X_cal, threshold_percentile=pct)
             all_results.append(
                 compute_metrics(
                     model_name="IsolationForest",
                     window_sec=window_sec,
                     threshold_percentile=pct,
-                    normal_val_preds=if_det.predict(X_val),
+                    normal_test_preds=if_det.predict(X_test),
                     fault_windows=fault_wins,
                     fault_preds=if_det.predict(X_fault),
                     faults=faults,
                 )
             )
 
-            ae_det = AutoencoderDetector(input_dim=extractor.feature_dim, epochs=35)
-            ae_det.fit(X_train, threshold_percentile=pct)
+            ae_det.calibrate(X_cal, threshold_percentile=pct)
             all_results.append(
                 compute_metrics(
                     model_name="Autoencoder",
                     window_sec=window_sec,
                     threshold_percentile=pct,
-                    normal_val_preds=ae_det.predict(X_val),
+                    normal_test_preds=ae_det.predict(X_test),
                     fault_windows=fault_wins,
                     fault_preds=ae_det.predict(X_fault),
                     faults=faults,
@@ -190,11 +197,16 @@ def run_evaluation(
 def format_markdown_table(results: Sequence[EvalMetrics]) -> str:
     lines = [
         "# Fault-Injection Evaluation Results\n",
-        "| Model | Window (s) | Threshold Pct | Faults Detected | Detection Rate | Normal Val FPR | Mean Latency (s) | Window F1 |",
+        "Chronological split: **60% Train / 20% Calibration / 20% Held-out Normal Test**. "
+        "Injected faults are synthetic (isolated `systemd-cat`, `systemd-run` cgroup OOM, and user service crash-loops).\n",
+        "| Model | Window (s) | Threshold Pct | Faults Detected | Detection Rate | Normal Test FPR | Latency (mean ± std s) | Window F1 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
-        lat = f"{r.mean_latency_sec:.1f}" if r.mean_latency_sec is not None else "N/A"
+        if r.mean_latency_sec is not None and r.std_latency_sec is not None:
+            lat = f"{r.mean_latency_sec:.1f} ± {r.std_latency_sec:.1f}"
+        else:
+            lat = "N/A"
         lines.append(
             f"| {r.model_name} | {r.window_sec:.0f} | p{r.threshold_percentile:.0f} | "
             f"{r.faults_detected}/{r.total_faults} | {r.detection_rate:.0%} | "
@@ -206,4 +218,3 @@ def format_markdown_table(results: Sequence[EvalMetrics]) -> str:
 if __name__ == "__main__":
     res = run_evaluation()
     print(format_markdown_table(res))
-

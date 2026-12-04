@@ -24,7 +24,7 @@ def test_compute_metrics_tracks_detection_fpr_and_latency():
         model_name="TestModel",
         window_sec=15.0,
         threshold_percentile=99.0,
-        normal_val_preds=normal_val_preds,
+        normal_test_preds=normal_val_preds,
         fault_windows=fault_windows,
         fault_preds=fault_preds,
         faults=faults,

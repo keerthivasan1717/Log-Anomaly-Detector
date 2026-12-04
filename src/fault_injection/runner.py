@@ -109,21 +109,25 @@ def inject_failing_service(duration_sec: float = 6.0) -> FaultEvent:
 
 def run_all_faults(
     output_path: str | Path = "data/fault_events.jsonl",
-    gap_sec: float = 8.0,
+    gap_sec: float = 6.0,
+    repeats: int = 5,
 ) -> list[FaultEvent]:
-    """Run all 3 fault scenarios with calm gaps and save ground-truth timestamps."""
+    """Run all 3 synthetic fault scenarios `repeats` times and save ground-truth timestamps."""
     events: list[FaultEvent] = []
 
-    print("[1/3] Injecting SSH brute-force burst...")
-    events.append(inject_ssh_bruteforce())
-    time.sleep(gap_sec)
+    for r in range(1, repeats + 1):
+        print(f"[Round {r}/{repeats}] Injecting SSH brute-force burst...")
+        events.append(inject_ssh_bruteforce())
+        time.sleep(gap_sec)
 
-    print("[2/3] Injecting cgroup OOM kill...")
-    events.append(inject_oom_kill())
-    time.sleep(gap_sec)
+        print(f"[Round {r}/{repeats}] Injecting cgroup OOM kill...")
+        events.append(inject_oom_kill())
+        time.sleep(gap_sec)
 
-    print("[3/3] Injecting failing systemd service crash-loop...")
-    events.append(inject_failing_service())
+        print(f"[Round {r}/{repeats}] Injecting failing systemd service crash-loop...")
+        events.append(inject_failing_service(duration_sec=5.0))
+        if r < repeats:
+            time.sleep(gap_sec)
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
