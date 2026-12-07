@@ -132,6 +132,11 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Linux Log Anomaly Detector", lifespan=lifespan)
 
 
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok", "monitor_status": state.status}
+
+
 @app.get("/api/state")
 def get_state() -> dict:
     return state.snapshot()

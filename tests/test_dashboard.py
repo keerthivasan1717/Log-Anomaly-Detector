@@ -12,6 +12,10 @@ def test_dashboard_routes_return_valid_state():
     assert resp_html.status_code == 200
     assert "Linux Log Anomaly Detector" in resp_html.text
 
+    resp_health = client.get("/health")
+    assert resp_health.status_code == 200
+    assert resp_health.json()["status"] == "ok"
+
     resp_state = client.get("/api/state")
     assert resp_state.status_code == 200
     payload = resp_state.json()
